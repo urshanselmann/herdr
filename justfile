@@ -35,6 +35,29 @@ ci filter='all()': lint
     just integration-assets-test
     just plugin-marketplace-test
 
+# Run the test suite against a safety-checked libghostty-vt.
+#
+# Releases build the vendored libghostty-vt with -Doptimize=ReleaseFast, which
+# compiles out its internal assertions, so terminal-state corruption is silent
+# and only surfaces later as an allocator abort in an unrelated allocation.
+# This lane rebuilds it with ReleaseSafe so those assertions fire on the write
+# that causes the damage.
+#
+# The zig build output directory is shared across cargo target directories, so
+# this forces a rebuild on the way in and invalidates it again on the way out,
+# to keep a ReleaseSafe archive from being linked into a normal build (or the
+# other way round).
+#
+# live_handoff is excluded by default: the ReleaseSafe binary is slow enough
+# that the replacement server misses the test's handoff deadline, which is a
+# property of this diagnostic build and not of the code under test. CI already
+# excludes that binary on part of its matrix.
+[unix]
+test-vt-safety filter='not binary(live_handoff)':
+    touch vendor/libghostty-vt/build.zig
+    LIBGHOSTTY_VT_OPTIMIZE=ReleaseSafe CARGO_TARGET_DIR=target/vt-safety cargo nextest run --locked -E "{{filter}}" --status-level fail --final-status-level fail --failure-output final --success-output never
+    touch vendor/libghostty-vt/build.zig
+
 # Run Windows target lint from Unix/macOS to catch cfg(windows) compile and clippy failures before CI
 [unix]
 windows-lint:

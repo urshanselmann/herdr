@@ -3242,6 +3242,67 @@ impl<'a> RowCellIter<'a> {
 mod tests {
     use super::*;
 
+    // A cursor style or hyperlink ID indexes a set stored in the memory of the
+    // page the cursor pin points at. `ESC [ 22 J` (scroll_complete) pushes the
+    // active area onto a later page while the cursor pin stays on an earlier
+    // one, and the reset path in the vendored `Screen.cursorReload` used to
+    // replace the pin directly. The cursor then held IDs that were dead or
+    // aliased unrelated entries on the destination page, and the next print
+    // attached a live cell to them, corrupting the page's reference counts.
+    //
+    // The reference-count damage is silent in the `ReleaseFast` libghostty-vt
+    // that Herdr ships: it surfaces later as an allocator abort in an unrelated
+    // allocation. Run this with `LIBGHOSTTY_VT_OPTIMIZE=ReleaseSafe` to make the
+    // vendored assertions fire on the write itself.
+    #[test]
+    fn scroll_clear_across_pages_keeps_cursor_refs_page_local() {
+        // Minimized upstream reproduction. Reading it:
+        //   A               print, so REP has something to repeat
+        //   ESC [ 48111 b   REP, filling the page and spilling onto a second
+        //   ESC ] 8 ; ; 0x93  OSC 8; the C1 byte terminates the OSC and makes
+        //                     the URI non-empty, so a hyperlink starts
+        //   ESC [ 11 A      CUU, moving the cursor back onto the first page
+        //   ESC [ 22 J      ED 22, i.e. scroll_complete -> Screen.scrollClear
+        //   B               print, which attaches the cursor hyperlink
+        //   ESC ] 8 ; ; ESC OSC 8 with an empty URI, ending the hyperlink
+        //
+        // The grid must be wide enough to fill a page from a single REP, so
+        // this does not reproduce at 80x24.
+        let mut terminal = Terminal::new(200, 50, 10_000_000).unwrap();
+        terminal.write(b"A\x1b[48111b\x1b]8;;\x93\x1b[11A\x1b[22JB\x1b]8;;\x1b");
+
+        // Keep writing styled and hyperlinked cells on the destination page so
+        // a corrupted cursor reference gets reused by later allocations.
+        for i in 0..200u32 {
+            terminal.write(format!("\x1b]8;;https://example.invalid/{i}\x07").as_bytes());
+            terminal.write(format!("\x1b[1;38;5;{}mS{i}\x1b[0m", i % 256).as_bytes());
+            terminal.write(b"\x1b]8;;\x07\r\n");
+        }
+
+        // Every hyperlink written above must still resolve to the URI it was
+        // opened with. A released-but-still-referenced entry reads back as a
+        // different link or as no link at all.
+        let rows = terminal.screen_text_rows().unwrap();
+        assert!(
+            rows.len() > 50,
+            "expected scrollback rows, got {}",
+            rows.len()
+        );
+
+        let mut seen = 0usize;
+        for y in 0..50u32 {
+            let Ok(Some(uri)) = terminal.viewport_hyperlink_uri(0, y) else {
+                continue;
+            };
+            assert!(
+                uri.starts_with("https://example.invalid/"),
+                "unexpected hyperlink at row {y}: {uri:?}"
+            );
+            seen += 1;
+        }
+        assert!(seen > 0, "expected surviving hyperlinks in the viewport");
+    }
+
     fn write_numbered_lines(terminal: &mut Terminal, count: usize) {
         for i in 0..count {
             terminal.write(format!("{i:06}\r\n").as_bytes());
